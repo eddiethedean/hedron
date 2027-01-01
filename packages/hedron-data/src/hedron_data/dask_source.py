@@ -245,20 +245,37 @@ class DaskDataSource(Generic[T]):
         return self.fetch(query)
 
     def fetch_with_plan(self, plan: TransformPlan) -> list[dict[str, object]]:
-        """Apply an explicit plan against a bounded in-memory window.
-
-        Fetches enough rows to honor offset+limit inside the plan without collecting
-        the full partition set beyond ``max_compute_rows``.
-        """
+        """Run the ordered plan only when a bounded page contains all required input."""
+        plan = plan.validated()
+        # Only an initial slice can bound the raw input. After a filter, search,
+        # sort or aggregate, even the first output row can depend on the last input.
         offset = 0
-        limit = plan.max_rows
+        prefix: int | None = None
         for step in plan.steps:
-            if step.op == "offset" and isinstance(step.value, (int, float, str)):
-                offset = max(0, int(step.value))
-            elif step.op == "sample" and isinstance(step.value, (int, float, str)):
-                limit = max(1, int(step.value))
-        window = min(offset + limit, self._max_compute_rows)
-        sample = self.fetch(DataQuery(offset=0, limit=window))
-        mapped = [_row_mapping(row) for row in sample.rows]
+            if step.op == "offset" and isinstance(step.value, int):
+                offset += step.value
+            elif step.op == "sample" and isinstance(step.value, int):
+                prefix = offset + min(step.value, plan.max_rows)
+                break
+            elif step.op != "project":
+                break
+
+        # Only shrink the page for a leading sample. Earlier steps must still
+        # see the bounded input for their intermediate row and byte checks.
+        window = self._max_compute_rows
+        if prefix is not None and plan.steps[0].op == "sample":
+            window = min(window, max(1, prefix))
+        page = self.fetch(DataQuery(limit=window))
+        if page.next_offset is not None and (prefix is None or prefix > len(page.rows)):
+            raise error(
+                "HED-DATA-0051",
+                title="Dask transform exceeds compute budget",
+                explanation=(
+                    f"The plan needs more than the {len(page.rows)} available rows "
+                    f"from a bounded page (max_compute_rows={self._max_compute_rows})."
+                ),
+                remediation="Narrow the input dataframe or start with a bounded sample.",
+            )
+        mapped = [_row_mapping(row) for row in page.rows]
         planned = apply_plan_in_memory(mapped, plan)
         return [{str(key): value for key, value in row.items()} for row in planned]
